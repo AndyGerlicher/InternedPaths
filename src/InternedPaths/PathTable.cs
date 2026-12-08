@@ -1,8 +1,11 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Unicode;
 using InternedPaths.Internal;
 
@@ -218,6 +221,31 @@ public sealed class PathTable
         return success;
     }
 
+    /// <summary>
+    /// Resolves <paramref name="path"/> against <paramref name="basePath"/> like <see cref="Combine(PathId, ReadOnlySpan{char})"/>,
+    /// but only finds an existing path and never adds anything. An absolute <paramref name="path"/> is looked up as is.
+    /// </summary>
+    /// <returns><see langword="false"/> if <paramref name="path"/> is invalid or the result is not in the table.</returns>
+    public bool TryGet(PathId basePath, ReadOnlySpan<char> path, out PathId result)
+    {
+        bool success = CombineCore(Validate(basePath), path, out int id, add: false) == ParseStatus.Success;
+        result = new PathId(id);
+        return success;
+    }
+
+    /// <summary>UTF-8 counterpart of <see cref="TryGet(PathId, ReadOnlySpan{char}, out PathId)"/>.</summary>
+    /// <returns><see langword="false"/> if <paramref name="utf8Path"/> is not valid UTF-8, is invalid, or the result is not in the table.</returns>
+    public bool TryGet(PathId basePath, ReadOnlySpan<byte> utf8Path, out PathId result)
+    {
+        int start = Validate(basePath);
+        using var path = new CharBuffer(stackalloc char[CharBuffer.StackLength], utf8Path.Length);
+        int id = 0;
+        bool success = TranscodeUtf8(utf8Path, path.Span, out int length)
+            && CombineCore(start, path.Span[..length], out id, add: false) == ParseStatus.Success;
+        result = new PathId(id);
+        return success;
+    }
+
     /// <summary>Adds an absolute UTF-8 path, or finds it if it already exists.</summary>
     /// <exception cref="ArgumentException"><paramref name="utf8Path"/> is not valid UTF-8 or not a valid absolute path.</exception>
     /// <exception cref="PathTooLongException">The normalized path is longer than <see cref="MaxPathLength"/>.</exception>
@@ -375,18 +403,7 @@ public sealed class PathTable
     }
 
     /// <summary>Gets the length of the path formatted as UTF-8, or 0 for <see cref="PathId.Invalid"/>.</summary>
-    public int GetUtf8Length(PathId path)
-    {
-        int length = 0;
-        for (int id = ValidateOrInvalid(path); id != 0;)
-        {
-            ref Node node = ref _nodes[id];
-            length += _atoms.GetUtf8Length(node.Atom) + (node.Depth > 2 ? 1 : 0);
-            id = node.Parent;
-        }
-
-        return length;
-    }
+    public int GetUtf8Length(PathId path) => Utf8Length(ValidateOrInvalid(path), 0);
 
     /// <summary>
     /// Formats a path as UTF-8 into <paramref name="destination"/>. ASCII components are copied without transcoding.
@@ -401,21 +418,7 @@ public sealed class PathTable
             return false;
         }
 
-        int position = length;
-        for (int id = path.Value; id != 0;)
-        {
-            ref Node node = ref _nodes[id];
-            position -= _atoms.GetUtf8Length(node.Atom);
-            _atoms.CopyToUtf8(node.Atom, destination[position..]);
-            if (node.Depth > 2)
-            {
-                destination[--position] = (byte)Separator;
-            }
-
-            id = node.Parent;
-        }
-
-        Debug.Assert(position == 0);
+        WriteBackwardUtf8(path.Value, 0, destination[..length]);
         bytesWritten = length;
         return true;
     }
@@ -453,48 +456,121 @@ public sealed class PathTable
     /// Gets the relative path from <paramref name="relativeTo"/> to <paramref name="path"/>, like
     /// <see cref="Path.GetRelativePath(string, string)"/>. Returns the formatted <paramref name="path"/> if the roots differ.
     /// </summary>
-    public string GetRelativePath(PathId relativeTo, PathId path)
+    /// <param name="relativeTo">The path the result is relative to.</param>
+    /// <param name="path">The path to format.</param>
+    /// <param name="separator">
+    /// The separator to write, or <c>'\0'</c> for <see cref="Separator"/>. A Windows-style table also accepts <c>'/'</c>.
+    /// </param>
+    public string GetRelativePath(PathId relativeTo, PathId path, char separator = '\0')
     {
-        int from = Validate(relativeTo);
-        int to = Validate(path);
-        int common = CommonAncestor(from, to);
-        if (common == 0)
+        RelativePlan plan = PlanRelative(Validate(relativeTo), Validate(path));
+        char resolved = ResolveSeparator(separator);
+        return string.Create(plan.Length, (Table: this, Plan: plan, Separator: resolved), static (span, state) =>
+            state.Table.WriteRelative(state.Plan, span, state.Separator));
+    }
+
+    /// <summary>
+    /// Gets the length in characters of <see cref="GetRelativePath"/>'s result, without formatting it.
+    /// Runs in time proportional to the depth difference between the two paths and their common ancestor.
+    /// </summary>
+    public int GetRelativeLength(PathId relativeTo, PathId path) => PlanRelative(Validate(relativeTo), Validate(path)).Length;
+
+    /// <summary>
+    /// Formats the relative path from <paramref name="relativeTo"/> to <paramref name="path"/> into <paramref name="destination"/>
+    /// without allocating. The text is the same as <see cref="GetRelativePath"/>.
+    /// </summary>
+    /// <param name="relativeTo">The path the result is relative to.</param>
+    /// <param name="path">The path to format.</param>
+    /// <param name="destination">The buffer to write to.</param>
+    /// <param name="charsWritten">The number of characters written.</param>
+    /// <param name="separator">
+    /// The separator to write, or <c>'\0'</c> for <see cref="Separator"/>. A Windows-style table also accepts <c>'/'</c>.
+    /// </param>
+    /// <returns><see langword="false"/> if <paramref name="destination"/> is too small.</returns>
+    public bool TryFormatRelative(PathId relativeTo, PathId path, Span<char> destination, out int charsWritten, char separator = '\0')
+    {
+        RelativePlan plan = PlanRelative(Validate(relativeTo), Validate(path));
+        char resolved = ResolveSeparator(separator);
+        if (destination.Length < plan.Length)
         {
-            return GetString(path);
+            charsWritten = 0;
+            return false;
         }
 
-        int ups = _nodes[from].Depth - _nodes[common].Depth;
-        int downLength = RelativeLength(common, to);
-        if (ups == 0 && downLength == 0)
+        WriteRelative(plan, destination[..plan.Length], resolved);
+        charsWritten = plan.Length;
+        return true;
+    }
+
+    /// <summary>
+    /// Formats the relative path from <paramref name="relativeTo"/> to <paramref name="path"/> as UTF-8 into
+    /// <paramref name="destination"/>. The text is the same as <see cref="GetRelativePath"/>.
+    /// </summary>
+    /// <param name="relativeTo">The path the result is relative to.</param>
+    /// <param name="path">The path to format.</param>
+    /// <param name="destination">The buffer to write to.</param>
+    /// <param name="bytesWritten">The number of bytes written.</param>
+    /// <param name="separator">
+    /// The separator to write, or <c>'\0'</c> for <see cref="Separator"/>. A Windows-style table also accepts <c>'/'</c>.
+    /// </param>
+    /// <returns><see langword="false"/> if <paramref name="destination"/> is too small.</returns>
+    public bool TryFormatRelativeUtf8(PathId relativeTo, PathId path, Span<byte> destination, out int bytesWritten, char separator = '\0')
+    {
+        RelativePlan plan = PlanRelative(Validate(relativeTo), Validate(path));
+        char resolved = ResolveSeparator(separator);
+        int length = plan.Common == 0
+            ? Utf8Length(plan.To, 0)
+            : plan.Ups == 0 && plan.DownLength == 0
+                ? 1
+                : plan.Length - plan.DownLength + (plan.DownLength > 0 ? Utf8Length(plan.To, plan.Common) : 0);
+        if (destination.Length < length)
         {
-            return ".";
+            bytesWritten = 0;
+            return false;
         }
 
-        int length = (ups * 3) - (ups > 0 ? 1 : 0) + (downLength > 0 ? downLength + (ups > 0 ? 1 : 0) : 0);
-        return string.Create(length, (Table: this, Common: common, To: to, Ups: ups), static (span, state) =>
+        destination = destination[..length];
+        if (plan.Common == 0)
         {
-            int position = 0;
-            for (int i = 0; i < state.Ups; i++)
+            WriteBackwardUtf8(plan.To, 0, destination);
+        }
+        else if (plan.Ups == 0 && plan.DownLength == 0)
+        {
+            destination[0] = (byte)'.';
+        }
+        else
+        {
+            int position = WriteUps(plan.Ups, destination, (byte)Separator);
+            if (position < destination.Length)
             {
-                if (i > 0)
-                {
-                    span[position++] = state.Table.Separator;
-                }
-
-                span[position++] = '.';
-                span[position++] = '.';
+                WriteBackwardUtf8(plan.To, plan.Common, destination[position..]);
             }
+        }
 
-            if (position < span.Length)
-            {
-                if (position > 0)
-                {
-                    span[position++] = state.Table.Separator;
-                }
+        if (resolved != Separator)
+        {
+            destination.Replace((byte)Separator, (byte)resolved);
+        }
 
-                state.Table.WriteBackward(state.To, state.Common, span[position..]);
-            }
-        });
+        bytesWritten = length;
+        return true;
+    }
+
+    /// <summary>Gets the ancestor of <paramref name="path"/> at <paramref name="depth"/>, where the root has depth 1.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="depth"/> is less than 1 or greater than the depth of <paramref name="path"/>.</exception>
+    public PathId GetAncestor(PathId path, int depth)
+    {
+        int id = Validate(path);
+        ref Node node = ref _nodes[id];
+        ArgumentOutOfRangeException.ThrowIfLessThan(depth, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(depth, node.Depth);
+        while (node.Depth > depth)
+        {
+            id = node.Parent;
+            node = ref _nodes[id];
+        }
+
+        return new PathId(id);
     }
 
     /// <summary>
@@ -523,6 +599,12 @@ public sealed class PathTable
 
         ref Node nodeA = ref _nodes[a];
         ref Node nodeB = ref _nodes[b];
+
+        // Siblings (as when sorting a directory's children) have distinct atoms, so one atom comparison decides.
+        if (nodeA.Parent == nodeB.Parent)
+        {
+            return _atoms.Compare(nodeA.Atom, nodeB.Atom);
+        }
 
         while (nodeA.Depth > nodeB.Depth)
         {
@@ -633,6 +715,105 @@ public sealed class PathTable
     public ChildEnumerator EnumerateChildren(PathId path) => new(this, Validate(path));
 
     /// <summary>
+    /// Gets the paths in the table whose parent is <paramref name="path"/>, ordered by name under the table's case
+    /// sensitivity (as <see cref="Comparer"/> orders them), for deterministic directory listings.
+    /// </summary>
+    public PathId[] GetSortedChildren(PathId path)
+    {
+        int parent = Validate(path);
+        int count = 0;
+        for (int id = Volatile.Read(ref _nodes[parent].FirstChild); id != 0; id = _nodes[id].NextSibling)
+        {
+            count++;
+        }
+
+        if (count == 0)
+        {
+            return [];
+        }
+
+        // Children can be added concurrently; the snapshot is the newest `count` of them (new children are prepended).
+        var result = new PathId[count];
+        int index = 0;
+        int textLength = 0;
+        bool ascii = true;
+        for (int id = Volatile.Read(ref _nodes[parent].FirstChild); index < count; id = _nodes[id].NextSibling)
+        {
+            int atom = _nodes[id].Atom;
+            result[index++] = new PathId(id);
+            textLength += _atoms.GetLength(atom);
+            ascii &= _atoms.IsAscii(atom);
+        }
+
+        if (ascii)
+        {
+            SortAsciiSiblings(result, textLength);
+        }
+        else
+        {
+            result.AsSpan().Sort(new SiblingComparer(this));
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Sorts ASCII siblings by copying each name once into a scratch buffer (uppercased when ignoring case, which orders
+    /// ASCII exactly as <see cref="StringComparison.OrdinalIgnoreCase"/>), so every comparison is a vectorized byte compare.
+    /// </summary>
+    private void SortAsciiSiblings(PathId[] siblings, int textLength)
+    {
+        // Padding lets every name's first 8 bytes be read as one big-endian integer.
+        byte[] text = ArrayPool<byte>.Shared.Rent(textLength + sizeof(ulong));
+        AsciiKey[] keys = ArrayPool<AsciiKey>.Shared.Rent(siblings.Length);
+        int offset = 0;
+        for (int i = 0; i < siblings.Length; i++)
+        {
+            int id = siblings[i].Value;
+            int length = _atoms.CopyAscii(_nodes[id].Atom, text.AsSpan(offset));
+            keys[i] = new AsciiKey(0, offset, length, id);
+            offset += length;
+        }
+
+        if (IgnoreCase)
+        {
+            Ascii.ToUpperInPlace(text.AsSpan(0, textLength), out _);
+        }
+
+        for (int i = 0; i < siblings.Length; i++)
+        {
+            // Bytes past the name are zeroed so that a shorter name's prefix sorts first, as in lexicographic order.
+            ref AsciiKey key = ref keys[i];
+            ulong prefix = BinaryPrimitives.ReadUInt64BigEndian(text.AsSpan(key.Offset, sizeof(ulong)));
+            key = key with { Prefix = key.Length >= sizeof(ulong) ? prefix : prefix & ~(ulong.MaxValue >> (key.Length * 8)) };
+        }
+
+        keys.AsSpan(0, siblings.Length).Sort(new AsciiKeyComparer(text));
+        for (int i = 0; i < siblings.Length; i++)
+        {
+            siblings[i] = new PathId(keys[i].Id);
+        }
+
+        ArrayPool<AsciiKey>.Shared.Return(keys);
+        ArrayPool<byte>.Shared.Return(text);
+    }
+
+    private readonly record struct AsciiKey(ulong Prefix, int Offset, int Length, int Id);
+
+    private readonly struct AsciiKeyComparer(byte[] text) : IComparer<AsciiKey>
+    {
+        public int Compare(AsciiKey x, AsciiKey y) =>
+            x.Prefix != y.Prefix
+                ? x.Prefix.CompareTo(y.Prefix)
+                : text.AsSpan(x.Offset, x.Length).SequenceCompareTo(text.AsSpan(y.Offset, y.Length));
+    }
+
+    private readonly struct SiblingComparer(PathTable table) : IComparer<PathId>
+    {
+        public int Compare(PathId x, PathId y) => table._atoms.Compare(table._nodes[x.Value].Atom, table._nodes[y.Value].Atom);
+    }
+
+    /// <summary>
     /// Enumerates the roots in the table, most recently added first.
     /// </summary>
     public ChildEnumerator EnumerateRoots() => new(this, 0);
@@ -725,7 +906,7 @@ public sealed class PathTable
     }
 
     /// <summary>Length of the text of <paramref name="id"/> that follows its ancestor <paramref name="ancestor"/>.</summary>
-    private int RelativeLength(int ancestor, int id)
+    internal int RelativeLength(int ancestor, int id)
     {
         if (ancestor == id)
         {
@@ -740,7 +921,7 @@ public sealed class PathTable
     /// Writes the components after <paramref name="stopAt"/> up to and including <paramref name="id"/>, filling
     /// <paramref name="destination"/> from the end. <paramref name="destination"/> must have exactly the right length.
     /// </summary>
-    private void WriteBackward(int id, int stopAt, Span<char> destination)
+    internal void WriteBackward(int id, int stopAt, Span<char> destination)
     {
         int position = destination.Length;
         while (id != stopAt)
@@ -756,6 +937,135 @@ public sealed class PathTable
         }
 
         Debug.Assert(position == 0);
+    }
+
+    /// <summary>UTF-8 counterpart of <see cref="WriteBackward"/>.</summary>
+    internal void WriteBackwardUtf8(int id, int stopAt, Span<byte> destination)
+    {
+        int position = destination.Length;
+        while (id != stopAt)
+        {
+            ref Node node = ref _nodes[id];
+            position -= _atoms.GetUtf8Length(node.Atom);
+            _atoms.CopyToUtf8(node.Atom, destination[position..]);
+            if (node.Parent != stopAt && node.Depth > 2)
+            {
+                destination[--position] = (byte)Separator;
+            }
+
+            id = node.Parent;
+        }
+
+        Debug.Assert(position == 0);
+    }
+
+    /// <summary>UTF-8 length of the components after <paramref name="stopAt"/> up to and including <paramref name="id"/>.</summary>
+    internal int Utf8Length(int id, int stopAt)
+    {
+        int length = 0;
+        while (id != stopAt)
+        {
+            ref Node node = ref _nodes[id];
+            length += _atoms.GetUtf8Length(node.Atom) + (node.Parent != stopAt && node.Depth > 2 ? 1 : 0);
+            id = node.Parent;
+        }
+
+        return length;
+    }
+
+    /// <summary>
+    /// The shape of a relative path: <see cref="Ups"/> <c>..</c> segments, then the components from <see cref="Common"/>
+    /// down to <see cref="To"/>. <see cref="Common"/> is 0 when the roots differ, in which case the text is the full path.
+    /// </summary>
+    private readonly record struct RelativePlan(int Common, int To, int Ups, int DownLength, int Length);
+
+    private RelativePlan PlanRelative(int from, int to)
+    {
+        int common = CommonAncestor(from, to);
+        if (common == 0)
+        {
+            return new RelativePlan(0, to, 0, _nodes[to].Length, _nodes[to].Length);
+        }
+
+        int ups = _nodes[from].Depth - _nodes[common].Depth;
+        int down = RelativeLength(common, to);
+        if (ups == 0 && down == 0)
+        {
+            return new RelativePlan(common, to, 0, 0, 1);
+        }
+
+        int length = (ups * 3) - (ups > 0 ? 1 : 0) + (down > 0 ? down + (ups > 0 ? 1 : 0) : 0);
+        return new RelativePlan(common, to, ups, down, length);
+    }
+
+    /// <summary>Writes a planned relative path; <paramref name="destination"/> must have exactly the planned length.</summary>
+    private void WriteRelative(in RelativePlan plan, Span<char> destination, char separator)
+    {
+        if (plan.Common == 0)
+        {
+            WriteBackward(plan.To, 0, destination);
+        }
+        else if (plan.Ups == 0 && plan.DownLength == 0)
+        {
+            destination[0] = '.';
+        }
+        else
+        {
+            int position = WriteUps(plan.Ups, destination, Separator);
+            if (position < destination.Length)
+            {
+                WriteBackward(plan.To, plan.Common, destination[position..]);
+            }
+        }
+
+        if (separator != Separator)
+        {
+            // Only a Windows table accepts another separator, and Windows components never contain '\' or '/'.
+            destination.Replace(Separator, separator);
+        }
+    }
+
+    /// <summary>
+    /// Writes <paramref name="ups"/> <c>..</c> segments joined by <paramref name="separator"/>, followed by a separator if
+    /// <paramref name="destination"/> has room for more. Returns the number of elements written.
+    /// </summary>
+    private static int WriteUps<T>(int ups, Span<T> destination, T separator)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        T dot = T.CreateTruncating('.');
+        int position = 0;
+        for (int i = 0; i < ups; i++)
+        {
+            if (i > 0)
+            {
+                destination[position++] = separator;
+            }
+
+            destination[position++] = dot;
+            destination[position++] = dot;
+        }
+
+        if (position > 0 && position < destination.Length)
+        {
+            destination[position++] = separator;
+        }
+
+        return position;
+    }
+
+    internal char ResolveSeparator(char separator)
+    {
+        if (separator == '\0' || separator == Separator)
+        {
+            return Separator;
+        }
+
+        if (separator == '/' && Style == PathStyle.Windows)
+        {
+            return '/';
+        }
+
+        throw new ArgumentOutOfRangeException(nameof(separator), separator, $"A {Style} table can only format with '{Separator}'{(Style == PathStyle.Windows ? " or '/'" : string.Empty)}.");
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -850,12 +1160,12 @@ public sealed class PathTable
     internal static bool TranscodeUtf8(ReadOnlySpan<byte> utf8, Span<char> destination, out int length) =>
         Utf8.ToUtf16(utf8, destination, out _, out length, replaceInvalidSequences: false) == OperationStatus.Done;
 
-    internal ParseStatus CombineCore(int start, ReadOnlySpan<char> path, out int result)
+    internal ParseStatus CombineCore(int start, ReadOnlySpan<char> path, out int result, bool add = true)
     {
         result = 0;
         if (LooksFullyQualified(path))
         {
-            return ResolveAbsolute(path, add: true, out result);
+            return ResolveAbsolute(path, add, out result);
         }
 
         if (Style == PathStyle.Windows && path.Length > 0)
@@ -879,10 +1189,10 @@ public sealed class PathTable
         }
 
         ParseStatus status = Lookup(start, path, out result, out int resumeId, out int resumeOffset);
-        return status == ParseStatus.NotFound ? Insert(resumeId, path[resumeOffset..], out result) : status;
+        return status == ParseStatus.NotFound && add ? Insert(resumeId, path[resumeOffset..], out result) : status;
     }
 
-    private ParseStatus ResolveAbsolute(ReadOnlySpan<char> path, bool add, out int result)
+    internal ParseStatus ResolveAbsolute(ReadOnlySpan<char> path, bool add, out int result)
     {
         result = 0;
         if (!TryParseRoot(path, out Root root))
@@ -1084,7 +1394,7 @@ public sealed class PathTable
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ReadOnlySpan<char> NormalizeSegment(ReadOnlySpan<char> segment) =>
-        Style == PathStyle.Windows && segment is not ("." or "..") ? segment.TrimEnd(". ") : segment;
+        Style == PathStyle.Windows && !segment.IsEmpty && segment[^1] is '.' or ' ' && segment is not ("." or "..") ? segment.TrimEnd(". ") : segment;
 
     private void ValidateComponent(ReadOnlySpan<char> name)
     {

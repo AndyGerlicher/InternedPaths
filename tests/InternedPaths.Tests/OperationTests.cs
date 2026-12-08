@@ -72,6 +72,24 @@ public class OperationTests
     }
 
     [Fact]
+    public void IgnoreCaseOrderingMatchesOrdinalIgnoreCase()
+    {
+        var table = new PathTable(PathStyle.Unix, ignoreCase: true);
+        string[] names = ["a", "A", "b", "B_", "b_", "_", "[", "`", "{", "z", "Z", "aa", "aB", "Ab", "a.cs", "A.CS", "é", "É", "ab", "abc", "ABD", "~", "@"];
+        PathId[] ids = [.. names.Select(n => table.GetOrAdd("/" + n))];
+
+        foreach (PathId x in ids)
+        {
+            foreach (PathId y in ids)
+            {
+                string nameX = table.GetName(x).ToString();
+                string nameY = table.GetName(y).ToString();
+                Assert.Equal(Math.Sign(string.Compare(nameX, nameY, StringComparison.OrdinalIgnoreCase)), Math.Sign(table.Compare(x, y)));
+            }
+        }
+    }
+
+    [Fact]
     public void ComparisonIsComponentWise()
     {
         string[] paths = ["/b", "/a-b", "/a/b", "/a", "/a/a/z", "/A", "/a/c"];
@@ -116,6 +134,34 @@ public class OperationTests
         Assert.True(_windows.TryGetChild(root, "X", out PathId child));
         Assert.Equal(@"C:\x", _windows.GetString(child));
         Assert.False(_windows.TryGetChild(root, "y", out _));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void SortedChildrenMatchComparerOrder(bool ignoreCase)
+    {
+        var table = new PathTable(PathStyle.Unix, ignoreCase);
+        string[] ascii = ["b", "B_", "a.cs", "A.CS2", "_x", "[", "`", "{", "Zed", "zed2", "file10", "file9", "File1", "LongCommonPrefixB", "longcommonprefix", "LONGCOMMONPREFIXa", "LongCommo"];
+        foreach (string name in ascii)
+        {
+            table.GetOrAdd("/ascii/" + name);
+            table.GetOrAdd("/mixed/" + name);
+        }
+
+        table.GetOrAdd("/mixed/é");
+        table.GetOrAdd("/mixed/Ünï");
+
+        foreach (string dir in new[] { "/ascii", "/mixed" })
+        {
+            PathId parent = table.GetOrAdd(dir);
+            PathId[] expected = [.. table.EnumerateChildren(parent)];
+            Array.Sort(expected, table.Comparer);
+
+            Assert.Equal(expected, table.GetSortedChildren(parent));
+        }
+
+        Assert.Empty(table.GetSortedChildren(table.GetOrAdd("/ascii/b")));
     }
 
     [Fact]

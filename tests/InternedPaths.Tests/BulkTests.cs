@@ -125,6 +125,40 @@ public class BulkTests
         Assert.Throws<ArgumentException>(() => map[new PathId(table.Count + 1)] = 1);
     }
 
+    [Fact]
+    public void PathSetTracksMembership()
+    {
+        var table = new PathTable(PathStyle.Unix, ignoreCase: false);
+        var set = new PathSet(table);
+        PathId[] ids = [.. Enumerable.Range(0, 3 * PathSet.ChunkSize).Select(i => table.GetOrAdd($"/f{i}"))];
+
+        // The middle chunk stays empty so enumeration skips a missing chunk.
+        PathId[] selected = [ids[^1], ids[0], ids[63], ids[64], ids[^2]];
+        foreach (PathId id in selected)
+        {
+            Assert.True(set.Add(id));
+        }
+
+        Assert.False(set.Add(ids[0]));
+        Assert.Equal(5, set.Count);
+        Assert.True(set.Contains(ids[64]));
+        Assert.False(set.Contains(ids[65]));
+        Assert.Equal(selected.OrderBy(id => id.Value), set);
+        Assert.True(set.Remove(ids[63]));
+        Assert.False(set.Remove(ids[63]));
+        Assert.False(set.Contains(ids[63]));
+        Assert.Throws<InvalidOperationException>(() =>
+        {
+            foreach (PathId id in set)
+            {
+                set.Add(ids[1]);
+            }
+        });
+        Assert.Throws<ArgumentException>(() => set.Add(new PathId(table.Count + 1)));
+        set.Clear();
+        Assert.Empty(set);
+    }
+
     private static T ParseUtf8<T>(byte[] text)
         where T : IUtf8SpanParsable<T> => T.Parse(text, null);
 }

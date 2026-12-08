@@ -105,12 +105,42 @@ internal sealed class AtomTable
     /// Determines whether atom <paramref name="id"/> is <paramref name="value"/>, whose hash is <paramref name="hash"/>.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Matches(int id, int hash, ReadOnlySpan<char> value) => _entries[id].Hash == hash && Equals(id, value);
+    public bool Matches(int id, int hash, ReadOnlySpan<char> value)
+    {
+        ref Entry entry = ref _entries[id];
+        if (entry.Hash != hash || (entry.LengthAndFlags & int.MaxValue) != value.Length)
+        {
+            return false;
+        }
+
+        byte[] page = _pages[entry.Location >>> PageOffsetBits];
+        ref byte data = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(page), entry.Location & (PageSize - 1));
+        if (entry.LengthAndFlags < 0)
+        {
+            return MemoryMarshal.CreateReadOnlySpan(ref Unsafe.As<byte, char>(ref data), value.Length).Equals(value, Comparison);
+        }
+
+        ReadOnlySpan<byte> ascii = MemoryMarshal.CreateReadOnlySpan(ref data, value.Length);
+
+        // Non-ASCII text never equals ASCII text under OrdinalIgnoreCase, so ASCII rules suffice here.
+        return IgnoreCase ? Ascii.EqualsIgnoreCase(ascii, value) : Ascii.Equals(ascii, value);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int GetLength(int id) => _entries[id].LengthAndFlags & int.MaxValue;
 
     public int GetHashCode(int id) => _entries[id].Hash;
+
+    /// <summary>Gets whether the atom is stored as ASCII.</summary>
+    public bool IsAscii(int id) => _entries[id].LengthAndFlags >= 0;
+
+    /// <summary>Copies an ASCII atom's bytes to <paramref name="destination"/>; the atom must be ASCII.</summary>
+    public int CopyAscii(int id, Span<byte> destination)
+    {
+        ReadOnlySpan<byte> data = GetData(id, out _, out _);
+        data.CopyTo(destination);
+        return data.Length;
+    }
 
     public int CopyTo(int id, Span<char> destination) => CopyTo(id, 0, destination);
 
@@ -207,10 +237,10 @@ internal sealed class AtomTable
 
         ReadOnlySpan<byte> xData = GetData(x, out int xLength, out bool xUtf16);
         ReadOnlySpan<byte> yData = GetData(y, out int yLength, out bool yUtf16);
-        if (!xUtf16 && !yUtf16 && !IgnoreCase)
+        if (!xUtf16 && !yUtf16)
         {
             // Byte order equals UTF-16 code unit order for ASCII.
-            return xData.SequenceCompareTo(yData);
+            return IgnoreCase ? CompareAsciiIgnoreCase(xData, yData) : xData.SequenceCompareTo(yData);
         }
 
         using var xBuffer = new CharBuffer(stackalloc char[CharBuffer.StackLength], xLength);
@@ -218,6 +248,32 @@ internal sealed class AtomTable
         ReadOnlySpan<char> xChars = Widen(xData, xUtf16, xBuffer.Span);
         ReadOnlySpan<char> yChars = Widen(yData, yUtf16, yBuffer.Span);
         return xChars.CompareTo(yChars, Comparison);
+    }
+
+    /// <summary>
+    /// Orders ASCII text as <see cref="StringComparison.OrdinalIgnoreCase"/> does: by code unit after uppercasing letters.
+    /// </summary>
+    private static int CompareAsciiIgnoreCase(ReadOnlySpan<byte> x, ReadOnlySpan<byte> y)
+    {
+        int length = Math.Min(x.Length, y.Length);
+
+        // Skip the identical prefix with a vectorized scan; names that differ usually differ early or only in case.
+        for (int i = x[..length].CommonPrefixLength(y[..length]); i < length; i++)
+        {
+            int a = x[i];
+            int b = y[i];
+            if (a != b)
+            {
+                a -= (uint)(a - 'a') <= 'z' - 'a' ? 0x20 : 0;
+                b -= (uint)(b - 'a') <= 'z' - 'a' ? 0x20 : 0;
+                if (a != b)
+                {
+                    return a - b;
+                }
+            }
+        }
+
+        return x.Length - y.Length;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
