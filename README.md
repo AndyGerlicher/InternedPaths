@@ -151,7 +151,7 @@ The benchmarks use BenchmarkDotNet 0.16.0-preview.2, because 0.15.x (through 0.1
 
 Tests use xUnit v3 on Microsoft.Testing.Platform (selected in `global.json`).
 
-CI builds and tests every push and pull request on Windows, Linux and macOS. Versions come from `version.json` and git history via [Nerdbank.GitVersioning](https://github.com/dotnet/Nerdbank.GitVersioning). To publish, tag a commit on `main` with its computed version (`nbgv tag`) and push the tag; GitHub Actions publishes it to nuget.org. Package versions are managed centrally in `Directory.Packages.props`.
+CI builds and tests every push and pull request on Windows and Linux. Versions come from `version.json` and git history via [Nerdbank.GitVersioning](https://github.com/dotnet/Nerdbank.GitVersioning). To publish, tag a commit on `main` with its computed version (`nbgv tag`) and push the tag; GitHub Actions publishes it to nuget.org. Package versions are managed centrally in `Directory.Packages.props`.
 
 ## Possible next steps
 
