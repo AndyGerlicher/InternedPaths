@@ -9,7 +9,6 @@
 
   <PropertyGroup>
     <IsPackable>true</IsPackable>
-    <VersionPrefix>0.1.0</VersionPrefix>
     <Description>Interned, normalized absolute paths for .NET: 4-byte path handles with O(1) equality, parent, depth and length, shared prefix storage, and zero-allocation parsing and formatting.</Description>
     <PackageTags>path;paths;intern;interning;normalize;filesystem;build</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>

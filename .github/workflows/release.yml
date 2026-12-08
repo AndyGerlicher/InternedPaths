@@ -1,6 +1,7 @@
 name: Release
 
-# Push a tag such as v0.1.0 to publish that version to nuget.org.
+# The version comes from version.json and git history (Nerdbank.GitVersioning). To publish, tag the commit with its
+# computed version (`nbgv tag`, or `git tag v<version>`) and push the tag.
 on:
   push:
     tags: ['v*']
@@ -19,23 +20,29 @@ jobs:
     environment: release
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # Nerdbank.GitVersioning computes the version from history
 
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
 
-      - name: Version
-        id: version
-        run: echo "value=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-
       - name: Build
-        run: dotnet build -c Release -p:Version=${{ steps.version.outputs.value }}
+        run: dotnet build -c Release
 
       - name: Test
         run: dotnet test -c Release --no-build
 
       - name: Pack
-        run: dotnet pack src/InternedPaths -c Release --no-build -o artifacts -p:Version=${{ steps.version.outputs.value }}
+        run: dotnet pack src/InternedPaths -c Release --no-build -o artifacts
+
+      - name: Check that the tag matches the package version
+        run: |
+          expected="artifacts/InternedPaths.${GITHUB_REF_NAME#v}.nupkg"
+          if [ ! -f "$expected" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the computed package version:" artifacts/*.nupkg
+            exit 1
+          fi
 
       # Trusted publishing: exchanges the GitHub OIDC token for a short-lived nuget.org API key.
       - name: NuGet login
