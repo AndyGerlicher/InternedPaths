@@ -12,6 +12,88 @@ internal static class MemoryComparison
         RunScenario(count, sharedNames: false);
         Console.WriteLine();
         RunScenario(count, sharedNames: true);
+        Console.WriteLine();
+        RunHashScenario(count);
+    }
+
+    /// <summary>
+    /// A build engine's source hashes: repo-relative path to 20-byte content hash, plus the folder tree used for
+    /// directory queries.
+    /// </summary>
+    private static void RunHashScenario(int count)
+    {
+        string root = SamplePaths.Root;
+        Console.WriteLine($"{count:N0} repo-relative paths with 20-byte content hashes (file names shared across directories)");
+
+        long dictionaryBytes = Measure(() =>
+        {
+            var hashes = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            foreach (string path in SamplePaths.Create(count, sharedNames: true))
+            {
+                hashes[path[(root.Length + 1)..]] = new byte[20];
+            }
+
+            return hashes;
+        });
+
+        long dictionaryAndTreeBytes = Measure(() =>
+        {
+            var hashes = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            var tree = new HasherScenarioBenchmarks.StringTree();
+            foreach (string path in SamplePaths.Create(count, sharedNames: true))
+            {
+                string relative = path[(root.Length + 1)..];
+                byte[] hash = new byte[20];
+                hashes[relative] = hash;
+                tree.AddFile(relative, hash);
+            }
+
+            return (hashes, tree);
+        });
+
+        long tableBytes = Measure(() =>
+        {
+            var table = new PathTable();
+            PathInserter inserter = table.CreateInserter(table.GetOrAdd(root));
+            var hashes = new PathMap<Sha1>(table);
+            foreach (string path in SamplePaths.Create(count, sharedNames: true))
+            {
+                hashes[inserter.Add(path.AsSpan(root.Length + 1))] = default;
+            }
+
+            return (table, hashes);
+        });
+
+        Console.WriteLine($"  Dictionary<string, byte[]>          : {Format(dictionaryBytes),9}  ({(double)dictionaryBytes / count:N0} B/file)");
+        Console.WriteLine($"  ...plus a folder tree for queries   : {Format(dictionaryAndTreeBytes),9}  ({(double)dictionaryAndTreeBytes / count:N0} B/file)");
+        Console.WriteLine($"  PathTable + PathMap<20-byte hash>   : {Format(tableBytes),9}  ({(double)tableBytes / count:N0} B/file, " +
+            $"{(double)dictionaryBytes / tableBytes:F1}x smaller than the dictionary, {(double)dictionaryAndTreeBytes / tableBytes:F1}x smaller than both)");
+
+        // A set holding every tenth file (such as modified files), on top of paths that already exist.
+        string[] relative = [.. SamplePaths.Create(count, sharedNames: true).Select(p => p[(root.Length + 1)..])];
+        var setTable = new PathTable();
+        PathInserter setInserter = setTable.CreateInserter(setTable.GetOrAdd(root));
+        PathId[] ids = [.. relative.Select(p => setInserter.Add(p))];
+        long hashSetBytes = Measure(() => new HashSet<string>(relative.Where((_, i) => i % 10 == 0), StringComparer.OrdinalIgnoreCase));
+        long pathSetBytes = Measure(() =>
+        {
+            var set = new PathSet(setTable);
+            for (int i = 0; i < ids.Length; i += 10)
+            {
+                set.Add(ids[i]);
+            }
+
+            return set;
+        });
+        GC.KeepAlive(relative);
+        Console.WriteLine($"  Set of every 10th file, strings already held: HashSet<string> {Format(hashSetBytes)}, PathSet {Format(pathSetBytes)} " +
+            $"({(double)hashSetBytes / pathSetBytes:F0}x smaller)");
+    }
+
+    [System.Runtime.CompilerServices.InlineArray(20)]
+    private struct Sha1
+    {
+        private byte _element0;
     }
 
     private static void RunScenario(int count, bool sharedNames)

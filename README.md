@@ -24,10 +24,18 @@ Span<char> buffer = stackalloc char[table.GetLength(id)];
 table.TryFormat(id, buffer, out _);                                            // zero-allocation formatting
 
 // Bulk ingestion: UTF-8 input, directory reuse across sorted paths, and per-path values.
-PathInserter inserter = table.CreateInserter(table.GetOrAdd("/repo"));
+PathId repoRoot = table.GetOrAdd("/repo");
+PathInserter inserter = table.CreateInserter(repoRoot);
 var hashes = new PathMap<byte[]>(table);
 hashes[inserter.Add("src/lib/a.cs"u8)] = hashA;                                // /repo/src/lib/a.cs
 hashes[inserter.Add("src/lib/b.cs"u8)] = hashB;                                // resolves only "b.cs"
+
+// Root-relative text: look up without adding, format without allocating, and tokenize named roots.
+table.TryGet(repoRoot, "src/lib/a.cs", out PathId a);                          // never adds
+table.TryFormatRelative(repoRoot, a, buffer, out int written);                 // src/lib/a.cs
+var tokenizer = new PathTokenizer(table, [new("", repoRoot), new("Out", table.GetOrAdd("/repo/out"))]);
+string key = tokenizer.GetString(table.GetOrAdd("/repo/out/bin/a.dll"));       // %Out%/bin/a.dll, same on every machine
+PathId back = tokenizer.Parse(key);                                            // this machine's /repo/out/bin/a.dll
 ```
 
 ## Types
@@ -39,7 +47,27 @@ hashes[inserter.Add("src/lib/b.cs"u8)] = hashB;                                /
 | `NormalizedPath` | 16 bytes | Table plus id. Formats, navigates and compares without a table argument. Implements `ISpanFormattable`, `IUtf8SpanFormattable`, `ISpanParsable<T>`, `IUtf8SpanParsable<T>`, and comparison operators. |
 | `PathAtom` | 16 bytes | An interned component, such as a file name. |
 | `PathInserter` | class | Resolves many paths against a base path, reusing the previous path's directories. Built for sorted listings such as `git ls-files`. |
-| `PathMap<TValue>` | class | Dictionary keyed by `PathId` with dense, chunked storage, for per-path data such as content hashes. |
+| `PathMap<TValue>` | class | Dictionary keyed by `PathId` with dense, chunked storage, for per-path data such as content hashes. Single writer, concurrent readers (like `Dictionary`). |
+| `PathSet` | class | Set of `PathId`s as a bitmap: 1 bit per possible id, no hashing. For modified-file or visited sets. |
+| `PathTokenizer` | class | Formats paths relative to named roots (`%Out%\bin\a.dll`, or plain `src\a.cs` under the default root) and parses them back. Immutable and thread-safe. |
+
+## Relative paths and portable text
+
+A table stores absolute paths only; relative text is always resolved against a base path, and produced from two paths.
+
+| Need | API |
+|---|---|
+| Resolve relative text, adding it | `Combine(base, text)`, `TryCombine`, `PathInserter.Add` (fastest for sorted input) |
+| Resolve relative text, never adding | `TryGet(base, text, out id)` (UTF-16 or UTF-8) |
+| Relative text from two paths | `GetRelativePath(from, to)`; `TryFormatRelative` / `TryFormatRelativeUtf8` write it without allocating, `GetRelativeLength` sizes the buffer |
+| Containment | `IsWithin(path, root)` (walks only the depth difference) |
+| The component below a root, such as a package folder | `GetAncestor(path, depth)` |
+| Deterministic directory listing | `GetSortedChildren(path)` (ordered like `OrdinalIgnoreCase` or `Ordinal`) |
+| Text identical across machines and enlistments | `PathTokenizer`: register each machine's roots under the same names |
+
+Relative formatting can use `/` instead of `\` on a Windows-style table (for git and other tools that expect it) by
+passing `separator: '/'`, or by creating the `PathTokenizer` with `separator: '/'`. Inside a process, keep `PathId`s;
+use the tokenizer only where paths cross a process or machine boundary, such as cache keys, fingerprints and persisted state.
 
 ## Semantics
 
@@ -83,18 +111,22 @@ hashes[inserter.Add("src/lib/b.cs"u8)] = hashB;                                /
   never inserts `a`.
 * **Cached depth and length.** Formatting fills an exactly sized buffer from the end in one walk, and `IsWithin` or
   `Compare` walk only the depth difference.
-* **Concurrency.** Reads are lock-free. Inserts take a short per-table lock. Storage is chunked and never moves, so
-  references stay valid without coordination, and a resized hash index is published as a new array.
+* **Concurrency.** Reads are lock-free and scale with threads. Inserts take a short per-table lock, so concurrent
+  inserts serialize: from several threads, inserting is slower per path than from one (about 400 vs 210 ns for new
+  paths). Ingest bulk listings on one thread with `PathInserter`. Storage is chunked and never moves, so references stay
+  valid without coordination, and a resized hash index is published as a new array.
 * **Child and sibling links** support enumerating children and descendants. Descendants are walked depth first with
   constant state rather than a stack.
 
 ### Modern .NET used
 
 `System.Threading.Lock`, generic `allows ref struct` matchers (span keys with zero allocation), `SearchValues<char>`,
-vectorized `System.Text.Ascii` (narrowing, widening and case-insensitive compare), `string.GetHashCode(span, comparison)`,
-`string.Create`, `IUtf8SpanFormattable` (ASCII components are copied directly as UTF-8), `ISpanParsable<T>`, generic-math
-operator interfaces, `params ReadOnlySpan<T>`, `[SkipLocalsInit]`, and `IsAotCompatible`. The rest is plain code that
-.NET 11's JIT optimizes well, such as bounds-check elimination and struct promotion.
+vectorized `System.Text.Ascii` (narrowing, widening, case-insensitive compare and uppercasing),
+`string.GetHashCode(span, comparison)`, `string.Create`, `IUtf8SpanFormattable` and `IUtf8SpanParsable<T>` (ASCII
+components are copied directly as UTF-8), `ISpanParsable<T>`, `FrozenDictionary` alternate lookups by
+`ReadOnlySpan<char>`, `MemoryExtensions.Sort` with struct comparers, vectorized `Span.Replace` and `CommonPrefixLength`,
+`[InlineArray]`, generic-math operator interfaces, `params ReadOnlySpan<T>`, `[SkipLocalsInit]`, and `IsAotCompatible`.
+The rest is plain code that .NET 11's JIT optimizes well, such as bounds-check elimination and struct promotion.
 
 ### Relationship to BuildXL
 
@@ -105,6 +137,7 @@ operator interfaces, `params ReadOnlySpan<T>`, `[SkipLocalsInit]`, and `IsAotCom
 | Child and sibling links with stackless descendant enumeration | Depth and expanded length are cached per node | Debug tags in ids, `NameFlags` and `ExtendedNameFlags`, `NameExpander` |
 | Lock-free reads, append-only growth | Path style is a table property rather than the host OS, so `\` is a valid character on Unix | `ContractsLight`, `ConcurrentBigSet`/`BigBuffer`, custom char helpers, object pools and hash helpers (replaced by the BCL) |
 | Expanded-order comparer with at most one component compare | Canonical roots instead of an empty-string Unix root sentinel | `RelativePath`/`FullSymbol`/`SymbolTable`, `Import`, and the lossy insertion cache |
+| Mount-relative tokens (`%Name%`) for machine-independent text | `PathTokenizer` is immutable, finds the deepest root by node id, and formats without allocating | |
 | | The ergonomic `NormalizedPath` carries its table, so callers don't pass a table everywhere | |
 
 ## Performance
@@ -120,6 +153,14 @@ All numbers below were measured on .NET 11.0.1, x64 (AVX2), single-threaded.
 | Every file name unique (worst case) | 134 MB (140 B/path) | 63 MB (66 B/path), **2.1x smaller** |
 | File names shared across directories (typical tree) | 126 MB (132 B/path) | 32 MB (33 B/path), **4.0x smaller** |
 
+Source hashes for a build (repo-relative path to 20-byte hash, shared file names):
+
+| `Dictionary<string, byte[]>` | ...plus a per-folder tree for directory queries | `PathTable` + `PathMap<20-byte hash>` (the table is the tree) |
+|---|---|---|
+| 167 MB (176 B/file) | 273 MB (286 B/file) | 48 MB (50 B/file), **3.5x / 5.8x smaller** |
+
+A set of every tenth file (such as modified files) on top of existing paths: `HashSet<string>` 3.0 MB, `PathSet` 0.1 MB.
+
 ### Operations (BenchmarkDotNet, 10,000 paths)
 
 `dotnet run -c Release --project bench/InternedPaths.Benchmarks -- --filter "*"`
@@ -132,11 +173,29 @@ All numbers below were measured on .NET 11.0.1, x64 (AVX2), single-threaded.
 | Parent | `Path.GetDirectoryName`: 19 ns, 84 B | `GetParent`: 2.3 ns, 0 B |
 | Ancestor check | `StartsWith` (separator-aware): 2.2 ns | `IsWithin`: 3.8 ns |
 | Equality | `string.Equals(OrdinalIgnoreCase)`: 3.5 ns or more (grows with length) | `==`: 2.4 ns (constant) |
+| Sort 10,000 paths | `Array.Sort(string[], OrdinalIgnoreCase)`: 1.5–1.8 ms | `Array.Sort(PathId[], table.Comparer)`: 1.9 ms (a directory sorts before its descendants) |
 | To text | (already a string) | `GetString`: 31 ns, 108 B; `TryFormat`: 26 ns, 0 B |
+| Repo-relative text from a path | `absolute.Substring(root.Length + 1)`: 6.5 ns, 92 B | `TryFormatRelative`: 28 ns, 0 B; `PathTokenizer.TryFormat`: 28 ns, 0 B |
+| Resolve repo-relative text to a full path | `GetFullPath(Combine(root, rel))`: 77 ns, 108 B | `Combine`: 81 ns, 0 B; `PathTokenizer.TryGet`: 82 ns, 0 B |
+| Look up a repo-relative string's hash | `FrozenDictionary<string, byte[]>` (exact key): 4.9 ns | `TryGet(root, rel)` + `PathMap`: 80 ns |
+| Set membership | `HashSet<string>.Contains`: 20 ns | `PathSet.Contains`: 2.3 ns |
+
+Build-engine source hasher, 100,000 files (`HasherScenarioBenchmarks`):
+
+| Operation | String-based | InternedPaths |
+|---|---|---|
+| Build the folder structure from the path → hash data | Parallel fill of a per-folder dictionary tree: 459 ns/file, 331 B | `PathInserter` + `PathMap`, one thread: 132 ns/file, 52 B |
+| All `*.cs` files under a folder, recursively, in name order | 17.1 µs, 18 KB | `GetSortedChildren` + `PathMap`: 13.8 µs, 2.3 KB |
 
 Interning a path costs about the same as normalizing it as a string once, and it allocates nothing. After that, structural
-operations are integer work, and memory is 2–4x lower. If you already hold canonical strings and only need set
-membership, a `HashSet<string>` lookup is faster than parsing; keep `PathId`s instead of strings to get the benefit.
+operations are integer work, and memory is 2–6x lower. Text lookups walk the path one component at a time (about 20 ns
+per component), so if you already hold the exact key string and only need a lookup, a string dictionary is faster: intern
+once at the boundary and keep `PathId`s instead of strings to get the benefit.
+
+## Contributing
+
+See [AGENTS.md](AGENTS.md). Every PR must include a benchmark comparison against `main` from `eng/perf.ps1`, and new
+scenarios need time and memory benchmarks.
 
 ## Building
 
@@ -155,6 +214,8 @@ CI builds and tests every push and pull request on Windows and Linux. Versions c
 
 ## Possible next steps
 
-* Striped write locks if insert contention shows up in profiles. Reads are already lock-free.
+* Concurrent inserts: a lock-free node append (CAS into the hash index) if parallel ingestion shows up in profiles.
+  Striped locks alone don't help, because the index and node storage are shared; merging the atom and node critical
+  sections was measured as 15% slower under contention and dropped.
 * Serialization: the chunked arrays and pages can be written out wholesale.
 * A lossy whole-path cache (as BuildXL has) for workloads that repeatedly intern identical strings.
