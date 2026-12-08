@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/bench/">
+    <Project Path="bench/InternedPaths.Benchmarks/InternedPaths.Benchmarks.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/InternedPaths/InternedPaths.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/InternedPaths.Tests/InternedPaths.Tests.csproj" />
+  </Folder>
+</Solution>
