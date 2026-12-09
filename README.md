@@ -32,6 +32,9 @@ hashes[inserter.Add("src/lib/b.cs"u8)] = hashB;                                /
 
 // Root-relative text: look up without adding, format without allocating, and tokenize named roots.
 table.TryGet(repoRoot, "src/lib/a.cs", out PathId a);                          // never adds
+PathLookup lookup = table.CreateLookup(repoRoot);                              // many lookups, never adds
+lookup.TryGet("src/lib/a.cs", out _);
+lookup.TryGet("src/lib/b.cs", out PathId b);                                   // resolves only "b.cs"
 table.TryFormatRelative(repoRoot, a, buffer, out int written);                 // src/lib/a.cs
 var tokenizer = new PathTokenizer(table, [new("", repoRoot), new("Out", table.GetOrAdd("/repo/out"))]);
 string key = tokenizer.GetString(table.GetOrAdd("/repo/out/bin/a.dll"));       // %Out%/bin/a.dll, same on every machine
@@ -47,6 +50,7 @@ PathId back = tokenizer.Parse(key);                                            /
 | `NormalizedPath` | 16 bytes | Table plus id. Formats, navigates and compares without a table argument. Implements `ISpanFormattable`, `IUtf8SpanFormattable`, `ISpanParsable<T>`, `IUtf8SpanParsable<T>`, and comparison operators. |
 | `PathAtom` | 16 bytes | An interned component, such as a file name. |
 | `PathInserter` | class | Resolves many paths against a base path, reusing the previous path's directories. Built for sorted listings such as `git ls-files`. |
+| `PathLookup` | class | The read-only counterpart of `PathInserter`: finds many relative paths without adding anything, reusing the previous path's directories. Built for clustered queries such as a build step's inputs. |
 | `PathMap<TValue>` | class | Dictionary keyed by `PathId` with dense, chunked storage, for per-path data such as content hashes. Single writer, concurrent readers (like `Dictionary`). |
 | `PathSet` | class | Set of `PathId`s as a bitmap: 1 bit per possible id, no hashing. For modified-file or visited sets. |
 | `PathTokenizer` | class | Formats paths relative to named roots (`%Out%\bin\a.dll`, or plain `src\a.cs` under the default root) and parses them back. Immutable and thread-safe. |
@@ -58,7 +62,7 @@ A table stores absolute paths only; relative text is always resolved against a b
 | Need | API |
 |---|---|
 | Resolve relative text, adding it | `Combine(base, text)`, `TryCombine`, `PathInserter.Add` (fastest for sorted input) |
-| Resolve relative text, never adding | `TryGet(base, text, out id)` (UTF-16 or UTF-8) |
+| Resolve relative text, never adding | `TryGet(base, text, out id)` (UTF-16 or UTF-8), `PathLookup.TryGet` (fastest when consecutive queries share directories) |
 | Relative text from two paths | `GetRelativePath(from, to)`; `TryFormatRelative` / `TryFormatRelativeUtf8` write it without allocating, `GetRelativeLength` sizes the buffer |
 | Containment | `IsWithin(path, root)` (walks only the depth difference) |
 | The component below a root, such as a package folder | `GetAncestor(path, depth)` |
@@ -187,10 +191,20 @@ Build-engine source hasher, 100,000 files (`HasherScenarioBenchmarks`):
 | Build the folder structure from the path → hash data | Parallel fill of a per-folder dictionary tree: 459 ns/file, 331 B | `PathInserter` + `PathMap`, one thread: 132 ns/file, 52 B |
 | All `*.cs` files under a folder, recursively, in name order | 17.1 µs, 18 KB | `GetSortedChildren` + `PathMap`: 13.8 µs, 2.3 KB |
 
+"Is this repo-relative path a known file?" for every file of a 400,000-file repository shaped like a large real one,
+without adding the queried paths (`RelativeTextLookupBenchmarks`; nothing allocates):
+
+| Query order | `FrozenDictionary<string, …>(OrdinalIgnoreCase).ContainsKey` | `TryGet(root, rel)` | `PathLookup.TryGet` |
+|---|---|---|---|
+| Listing order (consecutive queries share directories, like a build step's inputs) | 114 ns | 272 ns | 138 ns |
+| Shuffled | 189 ns | 530 ns | 522 ns |
+
 Interning a path costs about the same as normalizing it as a string once, and it allocates nothing. After that, structural
 operations are integer work, and memory is 2–6x lower. Text lookups walk the path one component at a time (about 20 ns
 per component), so if you already hold the exact key string and only need a lookup, a string dictionary is faster: intern
-once at the boundary and keep `PathId`s instead of strings to get the benefit.
+once at the boundary and keep `PathId`s instead of strings to get the benefit. When consecutive text lookups share
+directories, `PathLookup` resolves only the part of each path that differs from the previous one, which brings it close
+to a string dictionary.
 
 ## Contributing
 

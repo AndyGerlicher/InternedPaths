@@ -85,6 +85,137 @@ public class BulkTests
         Assert.Throws<ArgumentException>(() => table.GetOrAdd(invalid));
     }
 
+    [Theory]
+    [InlineData(PathStyle.Windows, true)]
+    [InlineData(PathStyle.Windows, false)]
+    [InlineData(PathStyle.Unix, false)]
+    public void LookupMatchesTryGet(PathStyle style, bool ignoreCase)
+    {
+        var table = new PathTable(style, ignoreCase);
+        string root = style == PathStyle.Windows ? @"C:\repo" : "/repo";
+        PathId rootId = table.GetOrAdd(root);
+        string[] parts = ["src", "Src", "ab", "abc", "AB", "d", "x.cs", ".", "..", "", "x.", "x ", "...", "é", "É", "c:", "a\0b", "a\\b", "missing"];
+        string[] prefixes = ["", "", "", "", "/", "\\", root + "/", style == PathStyle.Windows ? @"D:\" : "/abs/", @"\\?\C:\repo\", "C:"];
+        var random = new Random(42);
+        var inputs = new List<string>();
+        for (int i = 0; i < 5_000; i++)
+        {
+            int count = random.Next(0, 6);
+            var builder = new StringBuilder(prefixes[random.Next(prefixes.Length)]);
+            for (int j = 0; j < count; j++)
+            {
+                builder.Append(parts[random.Next(parts.Length)]);
+                if (j < count - 1 || random.Next(4) == 0)
+                {
+                    builder.Append(random.Next(2) == 0 ? '/' : '\\');
+                }
+            }
+
+            inputs.Add(builder.ToString());
+        }
+
+        // Half of the inputs exist, so lookups hit and miss in every order.
+        for (int i = 0; i < inputs.Count; i += 2)
+        {
+            table.TryCombine(rootId, inputs[i], out _);
+        }
+
+        string[] sorted = [.. inputs.Order(StringComparer.Ordinal)];
+        AssertLookupMatches(table, rootId, [.. inputs, .. sorted, .. sorted.Reverse(), .. sorted]);
+    }
+
+    [Fact]
+    public void LookupMatchesTryGetForAdversarialSequences()
+    {
+        var table = new PathTable(PathStyle.Windows, ignoreCase: true);
+        PathId rootId = table.GetOrAdd(@"C:\repo");
+        foreach (string path in new[] { @"src\ab", @"src\abc\d", @"src\abc\d\e.cs", @"src\x\y", @"out\bin\a.dll" })
+        {
+            table.Combine(rootId, path);
+        }
+
+        AssertLookupMatches(table, rootId,
+        [
+            @"src\ab", @"src\abc\d", @"src\abc", @"src\ab", @"src\a", @"src\abc\d\e.cs", @"src\abc\d\e.c", @"src\abc\d\e.csx",
+            @"SRC\ABC\D", @"src\ABC\d\E.CS", @"Src\abc\d", @"src/abc/d", @"src\\abc//d\", @"src\abc\.\d", @"src\abc.\d ",
+            @"src\abc\..\ab", @"src\abc\d\..\..\x\y", @"src\abc\missing\..\d", @"src\missing\..\abc\d", @"src\abc\d\..\..\..\..",
+            @"src\abc\missing", @"src\abc\missing\deeper\file", @"src\abc\d", @"src\abc\missing\..", @"src\abc\miss",
+            @"src\abc\d\e.cs", @"src\abc\", @"src\abc\d\e.cs\", @"src", @"", @".", @"..", @"src\abc\d|", @"src\abc\d\e:cs",
+            @"\repo\src\ab", @"C:\repo\src\ab", @"c:/REPO/src/abc", @"C:src", @"\\?\C:\repo\src\x\y", @"src\x\y", @"src\x",
+            @"out\bin\b.dll", @"out\bin\a.dll", @"out\obj\a.dll", @"out\bin\a.dll", @"out\bin", @"out\bin\a.dll\x",
+            @"src\abc\d\" + new string('z', PathTable.MaxPathLength), @"src\abc\d\e.cs",
+        ]);
+    }
+
+    [Fact]
+    public void LookupFindsPathsAddedAfterAMiss()
+    {
+        var table = new PathTable(PathStyle.Unix, ignoreCase: false);
+        PathId rootId = table.GetOrAdd("/repo");
+        PathId existing = table.Combine(rootId, "src/a/b.cs");
+        PathLookup lookup = table.CreateLookup(rootId);
+
+        Assert.True(lookup.TryGet("src/a/b.cs", out PathId found));
+        Assert.Equal(existing, found);
+        Assert.False(lookup.TryGet("src/a/new/c.cs", out _));
+        Assert.False(lookup.TryGet("src/a/new/c.cs", out _));
+        Assert.False(lookup.TryGet("src/a/new/d.cs", out _));
+
+        PathId added = table.Combine(rootId, "src/a/new/c.cs");
+        Assert.True(lookup.TryGet("src/a/new/c.cs", out found));
+        Assert.Equal(added, found);
+        Assert.True(lookup.TryGet("src/a/new", out found));
+        Assert.Equal(table.GetParent(added), found);
+        Assert.False(lookup.TryGet("src/a/new/d.cs", out _));
+
+        added = table.Combine(rootId, "src/a/new/d.cs");
+        Assert.True(lookup.TryGet("src/a/new/d.cs"u8, out found));
+        Assert.Equal(added, found);
+    }
+
+    [Fact]
+    public void LookupUtf8MatchesUtf16()
+    {
+        var table = new PathTable(PathStyle.Windows, ignoreCase: true);
+        PathId rootId = table.GetOrAdd(@"C:\Ünïcödé");
+        PathId id = table.Combine(rootId, "日本語/file😀.txt");
+        int count = table.Count;
+        PathLookup lookup = table.CreateLookup(rootId);
+
+        Assert.True(lookup.TryGet("日本語/file😀.txt"u8, out PathId found));
+        Assert.Equal(id, found);
+        Assert.True(lookup.TryGet(Encoding.UTF8.GetBytes(@"日本語\FILE😀.TXT"), out found));
+        Assert.Equal(id, found);
+        Assert.False(lookup.TryGet([.. "日本語/"u8, 0xFF], out found));
+        Assert.Equal(default, found);
+        Assert.False(lookup.TryGet([.. "日本語/file"u8, 0xF0, 0x9F], out _));
+        Assert.True(lookup.TryGet("日本語/file😀.txt"u8, out found));
+        Assert.Equal(id, found);
+        Assert.Equal(count, table.Count);
+    }
+
+    /// <summary>
+    /// Checks every input against <see cref="PathTable.TryGet(PathId, ReadOnlySpan{char}, out PathId)"/> in order, with
+    /// one lookup for UTF-16 and one for UTF-8 input, and checks that nothing is added.
+    /// </summary>
+    private static void AssertLookupMatches(PathTable table, PathId basePath, IEnumerable<string> inputs)
+    {
+        int count = table.Count;
+        PathLookup lookup = table.CreateLookup(basePath);
+        PathLookup utf8Lookup = table.CreateLookup(basePath);
+        foreach (string input in inputs)
+        {
+            bool expectedOk = table.TryGet(basePath, input, out PathId expected);
+            bool actualOk = lookup.TryGet(input, out PathId actual);
+            bool utf8Ok = utf8Lookup.TryGet(Encoding.UTF8.GetBytes(input), out PathId utf8Actual);
+
+            Assert.True(expectedOk == actualOk && expected == actual, $"UTF-16 '{input}': expected {expectedOk} {expected}, got {actualOk} {actual}");
+            Assert.True(expectedOk == utf8Ok && expected == utf8Actual, $"UTF-8 '{input}': expected {expectedOk} {expected}, got {utf8Ok} {utf8Actual}");
+        }
+
+        Assert.Equal(count, table.Count);
+    }
+
     [Fact]
     public void PathMapStoresValuesByPath()
     {
