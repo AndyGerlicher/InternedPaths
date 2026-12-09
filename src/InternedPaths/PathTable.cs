@@ -320,6 +320,13 @@ public sealed class PathTable
     public PathInserter CreateInserter(PathId basePath) => new(this, Validate(basePath));
 
     /// <summary>
+    /// Creates a lookup that finds many paths relative to <paramref name="basePath"/> without adding anything, reusing
+    /// the directories of the previous path. It is fastest when consecutive paths share directories, such as the inputs
+    /// of one build step.
+    /// </summary>
+    public PathLookup CreateLookup(PathId basePath) => new(this, Validate(basePath));
+
+    /// <summary>
     /// Adds a single child component under <paramref name="parent"/>, or finds it if it already exists.
     /// </summary>
     /// <exception cref="ArgumentException"><paramref name="name"/> is not a single valid path component.</exception>
@@ -1078,6 +1085,10 @@ public sealed class PathTable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int FindChild(int parent, ReadOnlySpan<char> name, int nameHash) =>
         _index.Find(HashNode(parent, nameHash), new ChildMatcher(this, parent, name, nameHash));
+
+    /// <summary>Finds an already-normalized component below <paramref name="parent"/>, or returns -1.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int FindChild(int parent, ReadOnlySpan<char> name) => FindChild(parent, name, _atoms.ComputeHash(name));
 
     private int GetOrAddChild(int parent, ReadOnlySpan<char> name, int nameHash)
     {
