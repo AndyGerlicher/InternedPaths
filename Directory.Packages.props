@@ -10,6 +10,6 @@
   <ItemGroup>
     <!-- 0.15.x does not recognize .NET 11. -->
     <PackageVersion Include="BenchmarkDotNet" Version="0.16.0-preview.2" />
-    <PackageVersion Include="xunit.v3" Version="4.0.3" />
+    <PackageVersion Include="xunit.v3" Version="4.0.4" />
   </ItemGroup>
 </Project>
